@@ -1,0 +1,118 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+# Never run two deployments at the same time
+concurrency:
+  group: quicknotes-deploy
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.names.outputs.backend }}
+      frontend: ${{ steps.names.outputs.frontend }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v5
+
+      # GHCR image names must be lowercase
+      - name: Set image names
+        id: names
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "backend=$repo/backend:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "frontend=$repo/frontend:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build frontend image
+        run: docker build -t "${{ steps.names.outputs.frontend }}" ./frontend
+
+      - name: Build backend image
+        run: docker build -t "${{ steps.names.outputs.backend }}" ./backend
+
+      - name: Push both images (commit tag + latest)
+        run: |
+          for image in "${{ steps.names.outputs.frontend }}" "${{ steps.names.outputs.backend }}"; do
+            docker push "$image"
+            docker tag "$image" "${image%:*}:latest"
+            docker push "${image%:*}:latest"
+          done
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    env:
+      HOST: ${{ secrets.EC2_HOST }}
+      USER_NAME: ${{ secrets.EC2_USER }}
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v5
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          HOST_KEY: ${{ secrets.EC2_HOST_KEY }}
+        run: |
+          for v in HOST USER_NAME SSH_KEY HOST_KEY; do
+            if [ -z "${!v}" ]; then
+              echo "::error::A required secret is missing ($v). See README.md"
+              exit 1
+            fi
+          done
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_key)
+          printf '%s\n' "$HOST_KEY" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CONF
+          Host ec2
+            HostName $HOST
+            User $USER_NAME
+            IdentityFile ~/.ssh/ec2_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ConnectTimeout 15
+          CONF
+
+      - name: Copy deployment files to EC2
+        env:
+          BACKEND_IMAGE: ${{ needs.build-and-push.outputs.backend }}
+          FRONTEND_IMAGE: ${{ needs.build-and-push.outputs.frontend }}
+        run: |
+          printf 'BACKEND_IMAGE=%s\nFRONTEND_IMAGE=%s\nAPP_PORT=80\n' \
+            "$BACKEND_IMAGE" "$FRONTEND_IMAGE" > deploy.env
+          ssh ec2 'mkdir -p ~/quicknotes'
+          scp docker-compose.yml ec2:quicknotes/docker-compose.yml
+          scp deploy.env ec2:quicknotes/.env
+
+      - name: Pull images and deploy
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The short-lived token is sent through stdin and removed afterwards
+          echo "$TOKEN" | ssh ec2 "docker login ghcr.io -u '$GITHUB_ACTOR' --password-stdin"
+          trap "ssh ec2 'docker logout ghcr.io'" EXIT
+          ssh ec2 'cd ~/quicknotes && docker compose pull && docker compose up -d --no-build --remove-orphans --wait --wait-timeout 120'
+
+      - name: Verify deployment
+        run: |
+          ssh ec2 'cd ~/quicknotes && docker compose ps'
+          curl -fsS --retry 10 --retry-delay 5 --retry-all-errors --max-time 10 "http://$HOST/health"
+          curl -fsS --retry 10 --retry-delay 5 --retry-all-errors --max-time 10 "http://$HOST/api/health"
+
+      - name: Show logs if something failed
+        if: failure()
+        run: ssh ec2 'cd ~/quicknotes && docker compose logs --tail=50' || true
+
+      - name: Remove SSH key from the runner
+        if: always()
+        run: rm -f ~/.ssh/ec2_key
